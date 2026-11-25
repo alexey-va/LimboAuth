@@ -10,7 +10,7 @@ plugins {
 }
 
 setGroup("net.elytrium")
-setVersion("1.1.14+ruscrafting.1")
+setVersion("1.1.14+ruscrafting.2")
 
 java {
     setSourceCompatibility(JavaVersion.VERSION_17)
@@ -70,6 +70,8 @@ dependencies {
 
 shadowJar {
     getArchiveClassifier().set("")
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
 
     exclude("META-INF/licenses/**")
     exclude("META-INF/maven/**")
@@ -209,6 +211,19 @@ sourceSets.main.getJava().srcDir(
 )
 
 assemble.dependsOn(shadowJar)
+
+sourceSets.test.compileClasspath += sourceSets.main.compileClasspath
+
+tasks.register("checkLauncherSessions", JavaExec) {
+    dependsOn(testClasses)
+    classpath = sourceSets.test.runtimeClasspath + sourceSets.main.compileClasspath
+    if (project.hasProperty("launcherTestJdbcJar")) {
+        classpath += files(project.property("launcherTestJdbcJar"))
+    }
+    mainClass.set("net.elytrium.limboauth.launcher.LauncherSessionCheck")
+}
+
+check.dependsOn(checkLauncherSessions)
 
 String getCurrentShortRevision() {
     OutputStream outputStream = new ByteArrayOutputStream()

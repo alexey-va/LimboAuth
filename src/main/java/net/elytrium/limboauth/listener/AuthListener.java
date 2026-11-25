@@ -21,13 +21,16 @@ import com.j256.ormlite.dao.Dao;
 import com.j256.ormlite.stmt.UpdateBuilder;
 import com.velocitypowered.api.event.PostOrder;
 import com.velocitypowered.api.event.Subscribe;
+import com.velocitypowered.api.event.connection.LoginEvent;
 import com.velocitypowered.api.event.connection.PostLoginEvent;
 import com.velocitypowered.api.event.connection.PreLoginEvent;
 import com.velocitypowered.api.event.connection.PreLoginEvent.PreLoginComponentResult;
 import com.velocitypowered.api.event.player.GameProfileRequestEvent;
+import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
 import com.velocitypowered.api.proxy.InboundConnection;
 import com.velocitypowered.api.util.UuidUtils;
 import com.velocitypowered.proxy.connection.MinecraftConnection;
+import com.velocitypowered.proxy.connection.client.ConnectedPlayer;
 import com.velocitypowered.proxy.connection.client.InitialInboundConnection;
 import com.velocitypowered.proxy.connection.client.LoginInboundConnection;
 import java.lang.invoke.MethodHandle;
@@ -58,11 +61,13 @@ public class AuthListener {
   private final Dao<RegisteredPlayer, String> playerDao;
   private final FloodgateApiHolder floodgateApi;
   private final Component errorOccurred;
+  private final LauncherLogin launcher;
 
   public AuthListener(LimboAuth plugin, Dao<RegisteredPlayer, String> playerDao, FloodgateApiHolder floodgateApi) {
     this.plugin = plugin;
     this.playerDao = playerDao;
     this.floodgateApi = floodgateApi;
+    this.launcher = new LauncherLogin(plugin.getLauncherSessions());
 
     this.errorOccurred = LimboAuth.getSerializer().deserialize(Settings.IMP.MAIN.STRINGS.ERROR_OCCURRED);
   }
@@ -75,6 +80,9 @@ public class AuthListener {
     }
 
     try {
+      if (this.launcher.preLogin(event)) {
+        return;
+      }
       String username = event.getUsername();
       if (!event.getResult().isForceOfflineMode()) {
         if (this.plugin.isPremium(username)) {
@@ -83,7 +91,7 @@ public class AuthListener {
           try {
             if (!Settings.IMP.MAIN.ONLINE_MODE_NEED_AUTH_STRICT) {
               CachedPremiumUser premiumUser = this.plugin.getPremiumCache(username);
-              MinecraftConnection connection = this.getConnection(event.getConnection());
+              MinecraftConnection connection = getConnection(event.getConnection());
               if (!connection.isClosed() && premiumUser != null && !premiumUser.isForcePremium()
                   && this.plugin.isPremiumInternal(username.toLowerCase(Locale.ROOT)).getState() == PremiumState.UNKNOWN) {
                 this.plugin.getPendingLogins().add(username);
@@ -105,7 +113,7 @@ public class AuthListener {
         }
       } else {
         try {
-          MinecraftConnection connection = this.getConnection(event.getConnection());
+          MinecraftConnection connection = getConnection(event.getConnection());
           if (!connection.isClosed()) {
             this.plugin.saveForceOfflineMode(username);
 
@@ -124,10 +132,19 @@ public class AuthListener {
     }
   }
 
-  private MinecraftConnection getConnection(InboundConnection inbound) throws Throwable {
-    LoginInboundConnection inboundConnection = (LoginInboundConnection) inbound;
-    InitialInboundConnection initialInbound = (InitialInboundConnection) DELEGATE_FIELD.invokeExact(inboundConnection);
-    return initialInbound.getConnection();
+  static MinecraftConnection getConnection(InboundConnection inbound) {
+    if (inbound instanceof ConnectedPlayer player) {
+      return player.getConnection();
+    }
+    if (inbound instanceof InitialInboundConnection initial) {
+      return initial.getConnection();
+    }
+    try {
+      InitialInboundConnection initial = (InitialInboundConnection) DELEGATE_FIELD.invokeExact((LoginInboundConnection) inbound);
+      return initial.getConnection();
+    } catch (Throwable throwable) {
+      throw new IllegalStateException("Unable to identify the Minecraft connection", throwable);
+    }
   }
 
   // Temporarily disabled because some clients send UUID version 4 (random UUID) even if the player is cracked
@@ -167,6 +184,13 @@ public class AuthListener {
 
   @Subscribe
   public void onLoginLimboRegister(LoginLimboRegisterEvent event) {
+    if (this.launcher.handles(event.getPlayer())) {
+      if (!this.launcher.authenticated(event.getPlayer())) {
+        event.getPlayer().disconnect(LauncherLogin.DENIED);
+      }
+      // Keep other plugins' Limbo callbacks. This connection must never seed the ordinary IP login cache.
+      return;
+    }
     // Player has completed online-mode authentication, can be sure that the player has premium account
     if (event.getPlayer().isOnlineMode()) {
       CachedPremiumUser premiumUser = this.plugin.getPremiumCache(event.getPlayer().getUsername());
@@ -184,6 +208,9 @@ public class AuthListener {
 
   @Subscribe(order = PostOrder.FIRST)
   public void onGameProfileRequest(GameProfileRequestEvent event) {
+    if (this.launcher.gameProfile(event)) {
+      return;
+    }
     if (Settings.IMP.MAIN.SAVE_UUID && (this.floodgateApi == null || !this.floodgateApi.isFloodgatePlayer(event.getOriginalProfile().getId()))) {
       RegisteredPlayer registeredPlayer = AuthSessionHandler.fetchInfo(this.playerDao, event.getOriginalProfile().getId());
 
@@ -229,6 +256,18 @@ public class AuthListener {
     if (event.isOnlineMode() && !Settings.IMP.MAIN.ONLINE_MODE_PREFIX.isEmpty()) {
       event.setGameProfile(event.getOriginalProfile().withName(Settings.IMP.MAIN.ONLINE_MODE_PREFIX + event.getUsername()));
     }
+  }
+
+  @Subscribe(order = PostOrder.LAST)
+  public void onLogin(LoginEvent event) {
+    if (this.launcher.handles(event.getPlayer()) && !this.launcher.authenticated(event.getPlayer())) {
+      event.setResult(LoginEvent.ComponentResult.denied(LauncherLogin.DENIED));
+    }
+  }
+
+  @Subscribe
+  public void onShutdown(ProxyShutdownEvent event) {
+    this.plugin.getLauncherSessions().close();
   }
 
   static {

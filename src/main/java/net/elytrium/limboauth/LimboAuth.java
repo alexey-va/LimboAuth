@@ -35,7 +35,9 @@ import com.j256.ormlite.table.TableInfo;
 import com.j256.ormlite.table.TableUtils;
 import com.velocitypowered.api.command.CommandManager;
 import com.velocitypowered.api.event.EventManager;
+import com.velocitypowered.api.event.PostOrder;
 import com.velocitypowered.api.event.Subscribe;
+import com.velocitypowered.api.event.connection.PreLoginEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
 import com.velocitypowered.api.network.ProtocolVersion;
 import com.velocitypowered.api.plugin.Dependency;
@@ -107,6 +109,8 @@ import net.elytrium.limboauth.event.PreRegisterEvent;
 import net.elytrium.limboauth.event.TaskEvent;
 import net.elytrium.limboauth.floodgate.FloodgateApiHolder;
 import net.elytrium.limboauth.handler.AuthSessionHandler;
+import net.elytrium.limboauth.launcher.LauncherJoinStore;
+import net.elytrium.limboauth.launcher.LauncherSessionService;
 import net.elytrium.limboauth.listener.AuthListener;
 import net.elytrium.limboauth.listener.BackendEndpointsListener;
 import net.elytrium.limboauth.model.RegisteredPlayer;
@@ -156,6 +160,7 @@ public class LimboAuth {
   private final Set<String> pendingLogins = ConcurrentHashMap.newKeySet();
 
   private final HttpClient client = HttpClient.newHttpClient();
+  private final LauncherSessionService launcherSessions;
 
   private final ProxyServer server;
   private final Metrics.Factory metricsFactory;
@@ -182,7 +187,7 @@ public class LimboAuth {
   private ScheduledTask purgePremiumCacheTask;
   private ScheduledTask purgeBruteforceCacheTask;
 
-  private ConnectionSource connectionSource;
+  private volatile ConnectionSource connectionSource;
   private Dao<RegisteredPlayer, String> playerDao;
   private Pattern nicknameValidationPattern;
   private Limbo authServer;
@@ -190,6 +195,8 @@ public class LimboAuth {
   @Inject
   public LimboAuth(Logger logger, ProxyServer server, Metrics.Factory metricsFactory, @DataDirectory Path dataDirectory) {
     setLogger(logger);
+    LauncherJoinStore joins = new LauncherJoinStore(() -> this.connectionSource, System.getenv("RUSCRAFTING_GAME_PROOF_KEY"));
+    this.launcherSessions = new LauncherSessionService(joins, logger);
 
     this.server = server;
     this.metricsFactory = metricsFactory;
@@ -214,9 +221,14 @@ public class LimboAuth {
 
     try {
       this.reload();
-    } catch (SQLRuntimeException exception) {
-      LOGGER.error("SQL EXCEPTION CAUGHT.", exception);
+      this.launcherSessions.startIfConfigured();
+    } catch (IOException | RuntimeException | LinkageError failure) {
+      // Velocity otherwise finishes booting even if an authentication plugin fails to initialize.
+      LOGGER.error("Minecraft authentication initialization failed ({}). Stopping the proxy.", failure.getClass().getSimpleName());
+      this.server.getEventManager().register(this, PreLoginEvent.class, PostOrder.LAST, login ->
+          login.setResult(PreLoginEvent.PreLoginComponentResult.denied(Component.text("Сервис входа временно недоступен."))));
       this.server.shutdown();
+      return;
     }
 
     Metrics metrics = this.metricsFactory.make(this, 13700);
@@ -228,6 +240,10 @@ public class LimboAuth {
     metrics.addCustomChart(new SimplePie("dimension", () -> String.valueOf(Settings.IMP.MAIN.DIMENSION)));
     metrics.addCustomChart(new SimplePie("save_uuid", () -> String.valueOf(Settings.IMP.MAIN.SAVE_UUID)));
     metrics.addCustomChart(new SingleLineChart("registered_players", () -> Math.toIntExact(this.playerDao.countOf())));
+  }
+
+  public LauncherSessionService getLauncherSessions() {
+    return this.launcherSessions;
   }
 
   @SuppressFBWarnings(value = "NP_NULL_ON_SOME_PATH", justification = "LEGACY_AMPERSAND can't be null in velocity.")
