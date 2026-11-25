@@ -17,6 +17,9 @@
 
 package net.elytrium.limboauth.listener;
 
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
 import com.j256.ormlite.dao.Dao;
 import com.j256.ormlite.stmt.UpdateBuilder;
 import com.velocitypowered.api.event.PostOrder;
@@ -28,13 +31,16 @@ import com.velocitypowered.api.event.connection.PreLoginEvent.PreLoginComponentR
 import com.velocitypowered.api.event.player.GameProfileRequestEvent;
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
 import com.velocitypowered.api.proxy.InboundConnection;
+import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.util.UuidUtils;
 import com.velocitypowered.proxy.connection.MinecraftConnection;
 import com.velocitypowered.proxy.connection.client.ConnectedPlayer;
 import com.velocitypowered.proxy.connection.client.InitialInboundConnection;
 import com.velocitypowered.proxy.connection.client.LoginInboundConnection;
+import io.netty.util.AttributeKey;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.net.InetSocketAddress;
 import java.sql.SQLException;
 import java.util.Locale;
 import java.util.UUID;
@@ -43,6 +49,7 @@ import net.elytrium.commons.utils.reflection.ReflectionException;
 import net.elytrium.limboapi.api.event.LoginLimboRegisterEvent;
 import net.elytrium.limboauth.LimboAuth;
 import net.elytrium.limboauth.LimboAuth.CachedPremiumUser;
+import net.elytrium.limboauth.LimboAuth.PremiumResponse;
 import net.elytrium.limboauth.LimboAuth.PremiumState;
 import net.elytrium.limboauth.Settings;
 import net.elytrium.limboauth.floodgate.FloodgateApiHolder;
@@ -55,6 +62,9 @@ import net.kyori.adventure.text.Component;
 public class AuthListener {
 
   private static final MethodHandle DELEGATE_FIELD;
+  private static final AttributeKey<UUID> VERIFIED_MOJANG_UUID = AttributeKey.valueOf("limboauth.ruscrafting.mojang");
+  private static final AttributeKey<Boolean> REQUIRE_FRESH_AUTH = AttributeKey.valueOf("limboauth.ruscrafting.require-fresh-auth");
+  private static final AttributeKey<Boolean> REJECTED_PROFILE = AttributeKey.valueOf("limboauth.ruscrafting.rejected-profile");
   //private static final MethodHandle LOGIN_FIELD;
 
   private final LimboAuth plugin;
@@ -62,12 +72,15 @@ public class AuthListener {
   private final FloodgateApiHolder floodgateApi;
   private final Component errorOccurred;
   private final LauncherLogin launcher;
+  private final LoadingCache<String, PremiumResponse> mojangProfiles;
 
   public AuthListener(LimboAuth plugin, Dao<RegisteredPlayer, String> playerDao, FloodgateApiHolder floodgateApi) {
     this.plugin = plugin;
     this.playerDao = playerDao;
     this.floodgateApi = floodgateApi;
     this.launcher = new LauncherLogin(plugin.getLauncherSessions());
+    this.mojangProfiles = CacheBuilder.newBuilder().maximumSize(4096).expireAfterWrite(1, TimeUnit.MINUTES)
+        .build(CacheLoader.from(plugin::isPremiumExternal));
 
     this.errorOccurred = LimboAuth.getSerializer().deserialize(Settings.IMP.MAIN.STRINGS.ERROR_OCCURRED);
   }
@@ -84,7 +97,13 @@ public class AuthListener {
         return;
       }
       String username = event.getUsername();
+      if (this.routeExplicitPasswordLogin(event, username)) {
+        return;
+      }
       if (!event.getResult().isForceOfflineMode()) {
+        if (this.routePasswordProfile(event, username)) {
+          return;
+        }
         if (this.plugin.isPremium(username)) {
           event.setResult(PreLoginEvent.PreLoginComponentResult.forceOnlineMode());
 
@@ -130,6 +149,65 @@ public class AuthListener {
       event.setResult(PreLoginComponentResult.denied(this.errorOccurred));
       throw throwable;
     }
+  }
+
+  private boolean routeExplicitPasswordLogin(PreLoginEvent event, String username) {
+    String host = Settings.IMP.MAIN.PASSWORD_LOGIN_HOST;
+    String requestedHost = event.getConnection().getVirtualHost().map(InetSocketAddress::getHostString).orElse("");
+    if (host.isEmpty() || !(host.equalsIgnoreCase(requestedHost) || (host + ".").equalsIgnoreCase(requestedHost))) {
+      return false;
+    }
+    RegisteredPlayer account = AuthSessionHandler.fetchInfo(this.playerDao, username);
+    if (!useSavedJavaProfiles() || event.getResult().isOnlineModeAllowed()
+        || account == null || account.getSavedUuid() == null || account.getHash().isEmpty()) {
+      event.setResult(PreLoginComponentResult.denied(Component.text("Для входа по этому адресу нужен игровой пароль RusCrafting.")));
+      return true;
+    }
+    getConnection(event.getConnection()).getChannel().attr(REQUIRE_FRESH_AUTH).set(true);
+    event.setResult(PreLoginComponentResult.forceOfflineMode());
+    return true;
+  }
+
+  private boolean routePasswordProfile(PreLoginEvent event, String username) {
+    if (event.getResult().isOnlineModeAllowed()) {
+      return true;
+    }
+    if (!useSavedJavaProfiles()) {
+      return false;
+    }
+    RegisteredPlayer account = AuthSessionHandler.fetchInfo(this.playerDao, username);
+    if (account == null || account.getHash().isEmpty() || account.getUuid().isEmpty()) {
+      return false;
+    }
+
+    UUID offeredId = event.getUniqueId();
+    UUID registeredMojangId = account.getMojangUuid();
+    UUID mojangId = registeredMojangId;
+    if (mojangId == null && offeredId != null && offeredId.version() == 4) {
+      mojangId = this.mojangProfiles.getUnchecked(account.getLowercaseNickname()).getUuid();
+    }
+    boolean requestMojangProof = mojangId != null && mojangId.equals(offeredId);
+    if (registeredMojangId != null || requestMojangProof) {
+      getConnection(event.getConnection()).getChannel().attr(REQUIRE_FRESH_AUTH).set(true);
+    }
+    // Login Start is untrusted. This only chooses the handshake. Each path checks its own proof.
+    event.setResult(requestMojangProof ? PreLoginComponentResult.forceOnlineMode() : PreLoginComponentResult.forceOfflineMode());
+    return true;
+  }
+
+  public static boolean useSavedJavaProfiles() {
+    return Settings.IMP.MAIN.SAVE_UUID && Settings.IMP.MAIN.SAVE_PREMIUM_ACCOUNTS
+        && !Settings.IMP.MAIN.FORCE_OFFLINE_UUID && !Settings.IMP.MAIN.FORCE_OFFLINE_MODE
+        && !Settings.IMP.MAIN.ONLINE_MODE_NEED_AUTH && Settings.IMP.MAIN.ONLINE_MODE_NEED_AUTH_STRICT
+        && (!Settings.IMP.MAIN.MOD.ENABLED || !Settings.IMP.MAIN.MOD.LOGIN_ONLY_BY_MOD);
+  }
+
+  public static UUID getVerifiedMojangUuid(Player player) {
+    return getConnection(player).getChannel().attr(VERIFIED_MOJANG_UUID).get();
+  }
+
+  public static boolean requiresFreshPassword(Player player) {
+    return Boolean.TRUE.equals(getConnection(player).getChannel().attr(REQUIRE_FRESH_AUTH).get());
   }
 
   static MinecraftConnection getConnection(InboundConnection inbound) {
@@ -184,6 +262,10 @@ public class AuthListener {
 
   @Subscribe
   public void onLoginLimboRegister(LoginLimboRegisterEvent event) {
+    if (hasRejectedProfile(event.getPlayer())) {
+      disconnectProfile(event.getPlayer());
+      return;
+    }
     if (this.launcher.handles(event.getPlayer())) {
       if (!this.launcher.authenticated(event.getPlayer())) {
         event.getPlayer().disconnect(LauncherLogin.DENIED);
@@ -201,7 +283,7 @@ public class AuthListener {
       this.plugin.getPendingLogins().remove(event.getPlayer().getUsername());
     }
 
-    if (this.plugin.needAuth(event.getPlayer())) {
+    if (requiresFreshPassword(event.getPlayer()) || this.plugin.needAuth(event.getPlayer())) {
       event.addOnJoinCallback(() -> this.plugin.authPlayer(event.getPlayer()));
     }
   }
@@ -211,14 +293,42 @@ public class AuthListener {
     if (this.launcher.gameProfile(event)) {
       return;
     }
+    try {
+      this.applySavedProfile(event);
+    } catch (RuntimeException e) {
+      disconnectProfile(event.getConnection());
+      throw e;
+    }
+  }
+
+  private void applySavedProfile(GameProfileRequestEvent event) {
     if (Settings.IMP.MAIN.SAVE_UUID && (this.floodgateApi == null || !this.floodgateApi.isFloodgatePlayer(event.getOriginalProfile().getId()))) {
-      RegisteredPlayer registeredPlayer = AuthSessionHandler.fetchInfo(this.playerDao, event.getOriginalProfile().getId());
+      UUID originalId = event.getOriginalProfile().getId();
+      RegisteredPlayer named = AuthSessionHandler.fetchInfo(this.playerDao, event.getUsername());
+      if (event.isOnlineMode() && useSavedJavaProfiles()) {
+        UUID firstId = getConnection(event.getConnection()).getChannel().attr(VERIFIED_MOJANG_UUID).setIfAbsent(originalId);
+        if (firstId != null) {
+          originalId = firstId;
+        }
+      }
+      RegisteredPlayer registeredPlayer = AuthSessionHandler.fetchInfo(this.playerDao, originalId);
+      if (event.isOnlineMode() && useSavedJavaProfiles() && named != null) {
+        UUID linkedMojangId = named.getMojangUuid();
+        if ((linkedMojangId != null && !linkedMojangId.equals(originalId))
+            || (registeredPlayer != null && !named.getLowercaseNickname().equals(registeredPlayer.getLowercaseNickname()))) {
+          disconnectProfile(event.getConnection());
+          return;
+        }
+        if (!named.getHash().isEmpty()) {
+          getConnection(event.getConnection()).getChannel().attr(REQUIRE_FRESH_AUTH).set(true);
+        }
+      }
 
       if (registeredPlayer != null && !registeredPlayer.getUuid().isEmpty()) {
-        event.setGameProfile(event.getOriginalProfile().withId(UUID.fromString(registeredPlayer.getUuid())));
+        event.setGameProfile(event.getOriginalProfile().withId(registeredPlayer.getSavedUuid()));
         return;
       }
-      registeredPlayer = AuthSessionHandler.fetchInfo(this.playerDao, event.getUsername());
+      registeredPlayer = named;
 
       if (registeredPlayer != null) {
         String currentUuid = registeredPlayer.getUuid();
@@ -231,7 +341,7 @@ public class AuthListener {
             throw new SQLRuntimeException(e);
           }
         } else {
-          event.setGameProfile(event.getOriginalProfile().withId(UUID.fromString(currentUuid)));
+          event.setGameProfile(event.getOriginalProfile().withId(registeredPlayer.getSavedUuid()));
         }
       }
     } else if (event.isOnlineMode()) {
@@ -258,9 +368,27 @@ public class AuthListener {
     }
   }
 
+  private static void disconnectProfile(InboundConnection inbound) {
+    getConnection(inbound).getChannel().attr(REJECTED_PROFILE).set(true);
+    Component reason = Component.text("Лицензия Minecraft и ник связаны с разными игровыми профилями RusCrafting.");
+    if (inbound instanceof LoginInboundConnection connection) {
+      connection.disconnect(reason);
+    } else if (inbound instanceof Player player) {
+      player.disconnect(reason);
+    } else if (inbound instanceof InitialInboundConnection connection) {
+      connection.disconnect(reason);
+    }
+  }
+
+  private static boolean hasRejectedProfile(InboundConnection inbound) {
+    return Boolean.TRUE.equals(getConnection(inbound).getChannel().attr(REJECTED_PROFILE).get());
+  }
+
   @Subscribe(order = PostOrder.LAST)
   public void onLogin(LoginEvent event) {
-    if (this.launcher.handles(event.getPlayer()) && !this.launcher.authenticated(event.getPlayer())) {
+    if (hasRejectedProfile(event.getPlayer())) {
+      event.setResult(LoginEvent.ComponentResult.denied(this.errorOccurred));
+    } else if (this.launcher.handles(event.getPlayer()) && !this.launcher.authenticated(event.getPlayer())) {
       event.setResult(LoginEvent.ComponentResult.denied(LauncherLogin.DENIED));
     }
   }

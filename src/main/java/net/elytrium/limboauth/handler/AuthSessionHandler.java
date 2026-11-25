@@ -46,6 +46,7 @@ import net.elytrium.limboauth.Settings;
 import net.elytrium.limboauth.event.PostAuthorizationEvent;
 import net.elytrium.limboauth.event.PostRegisterEvent;
 import net.elytrium.limboauth.event.TaskEvent;
+import net.elytrium.limboauth.listener.AuthListener;
 import net.elytrium.limboauth.migration.MigrationHash;
 import net.elytrium.limboauth.model.RegisteredPlayer;
 import net.elytrium.limboauth.model.SQLRuntimeException;
@@ -105,7 +106,8 @@ public class AuthSessionHandler implements LimboSessionHandler {
       bossbarColor,
       bossbarOverlay
   );
-  private final boolean loginOnlyByMod = Settings.IMP.MAIN.MOD.ENABLED && Settings.IMP.MAIN.MOD.LOGIN_ONLY_BY_MOD;
+  private final boolean acceptModSession;
+  private final boolean loginOnlyByMod;
 
   @Nullable
   private RegisteredPlayer playerInfo;
@@ -123,6 +125,8 @@ public class AuthSessionHandler implements LimboSessionHandler {
     this.proxyPlayer = proxyPlayer;
     this.plugin = plugin;
     this.playerInfo = playerInfo;
+    this.acceptModSession = Settings.IMP.MAIN.MOD.ENABLED && !AuthListener.requiresFreshPassword(proxyPlayer);
+    this.loginOnlyByMod = this.acceptModSession && Settings.IMP.MAIN.MOD.LOGIN_ONLY_BY_MOD;
   }
 
   @Override
@@ -249,7 +253,7 @@ public class AuthSessionHandler implements LimboSessionHandler {
 
         if (password.length() > 0 && checkPassword(password, this.playerInfo, this.playerDao)) {
           if (this.playerInfo.getTotpToken().isEmpty()) {
-            this.finishLogin();
+            this.finishPasswordLogin();
           } else {
             this.totpState = true;
             this.sendMessage(true);
@@ -264,7 +268,7 @@ public class AuthSessionHandler implements LimboSessionHandler {
         return;
       } else if (command == Command.TOTP && this.totpState && this.playerInfo != null) {
         if (TOTP_CODE_VERIFIER.isValidCode(this.playerInfo.getTotpToken(), args[1])) {
-          this.finishLogin();
+          this.finishPasswordLogin();
           return;
         } else {
           this.checkBruteforceAttempts();
@@ -277,7 +281,7 @@ public class AuthSessionHandler implements LimboSessionHandler {
 
   @Override
   public void onGeneric(Object packet) {
-    if (Settings.IMP.MAIN.MOD.ENABLED && packet instanceof PluginMessagePacket) {
+    if (this.acceptModSession && packet instanceof PluginMessagePacket) {
       PluginMessagePacket pluginMessage = (PluginMessagePacket) packet;
       String channel = pluginMessage.getChannel();
 
@@ -427,6 +431,16 @@ public class AuthSessionHandler implements LimboSessionHandler {
         .thenAcceptAsync(this::finishAuth);
   }
 
+  private void finishPasswordLogin() {
+    try {
+      this.plugin.linkVerifiedMojangPlayer(this.proxyPlayer, this.playerInfo);
+    } catch (SQLException e) {
+      this.proxyPlayer.disconnect(databaseErrorKick);
+      throw new SQLRuntimeException(e);
+    }
+    this.finishLogin();
+  }
+
   private void finishAuth(TaskEvent event) {
     if (event.getResult() == TaskEvent.Result.CANCEL) {
       this.proxyPlayer.disconnect(event.getReason());
@@ -558,8 +572,12 @@ public class AuthSessionHandler implements LimboSessionHandler {
 
   public static RegisteredPlayer fetchInfo(Dao<RegisteredPlayer, String> playerDao, UUID uuid) {
     try {
-      List<RegisteredPlayer> playerList = playerDao.queryForEq(RegisteredPlayer.PREMIUM_UUID_FIELD, uuid.toString());
-      return (playerList != null ? playerList.size() : 0) == 0 ? null : playerList.get(0);
+      List<RegisteredPlayer> playerList = playerDao.queryBuilder().where()
+          .in(RegisteredPlayer.PREMIUM_UUID_FIELD, uuid.toString(), uuid.toString().replace("-", "")).query();
+      if (playerList.size() > 1) {
+        throw new SQLException("Multiple game profiles reference the same Minecraft identity");
+      }
+      return playerList.isEmpty() ? null : playerList.get(0);
     } catch (SQLException e) {
       throw new SQLRuntimeException(e);
     }

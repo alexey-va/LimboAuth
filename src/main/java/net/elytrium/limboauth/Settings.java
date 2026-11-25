@@ -109,6 +109,8 @@ public class Settings extends YamlConfig {
         "Can be disabled to reduce the size of stored data in the database"
     })
     public boolean SAVE_PREMIUM_ACCOUNTS = true;
+    @Comment("Optional virtual host for explicit password login when a third-party client sends the UUID of a license it cannot authenticate.")
+    public String PASSWORD_LOGIN_HOST = "";
     public boolean ENABLE_TOTP = true;
     public boolean TOTP_NEED_PASSWORD = true;
     public boolean REGISTER_NEED_REPEAT_PASSWORD = true;

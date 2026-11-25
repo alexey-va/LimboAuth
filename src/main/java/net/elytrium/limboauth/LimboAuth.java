@@ -28,7 +28,9 @@ import com.j256.ormlite.dao.DaoManager;
 import com.j256.ormlite.dao.GenericRawResults;
 import com.j256.ormlite.db.DatabaseType;
 import com.j256.ormlite.field.FieldType;
+import com.j256.ormlite.field.SqlType;
 import com.j256.ormlite.stmt.QueryBuilder;
+import com.j256.ormlite.stmt.SelectArg;
 import com.j256.ormlite.stmt.UpdateBuilder;
 import com.j256.ormlite.support.ConnectionSource;
 import com.j256.ormlite.table.TableInfo;
@@ -68,6 +70,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -583,25 +586,32 @@ public class LimboAuth {
     RegisteredPlayer registeredPlayer = AuthSessionHandler.fetchInfo(this.playerDao, nickname);
 
     boolean onlineMode = player.isOnlineMode();
+    if (!onlineMode && AuthListener.requiresFreshPassword(player)
+        && (registeredPlayer == null || registeredPlayer.getHash().isEmpty() || !player.getUniqueId().equals(registeredPlayer.getSavedUuid()))) {
+      player.disconnect(this.reconnectKick);
+      return;
+    }
+    UUID verifiedMojang = onlineMode ? AuthListener.getVerifiedMojangUuid(player) : null;
+    boolean linkedMojang = verifiedMojang != null && registeredPlayer != null && verifiedMojang.equals(registeredPlayer.getMojangUuid());
     TaskEvent.Result result = TaskEvent.Result.NORMAL;
 
     if (onlineMode || isFloodgate) {
       if (registeredPlayer == null || registeredPlayer.getHash().isEmpty()) {
         RegisteredPlayer nicknameRegisteredPlayer = registeredPlayer;
-        registeredPlayer = AuthSessionHandler.fetchInfo(this.playerDao, player.getUniqueId());
+        UUID premiumIdentity = verifiedMojang == null ? player.getUniqueId() : verifiedMojang;
+        registeredPlayer = AuthSessionHandler.fetchInfo(this.playerDao, premiumIdentity);
 
         if (nicknameRegisteredPlayer != null && registeredPlayer == null && nicknameRegisteredPlayer.getHash().isEmpty()) {
           registeredPlayer = nicknameRegisteredPlayer;
-          registeredPlayer.setPremiumUuid(player.getUniqueId().toString());
           try {
-            this.playerDao.update(registeredPlayer);
+            this.storeMojangIdentity(registeredPlayer, premiumIdentity);
           } catch (SQLException e) {
             throw new SQLRuntimeException(e);
           }
         }
 
         if (nicknameRegisteredPlayer == null && registeredPlayer == null && Settings.IMP.MAIN.SAVE_PREMIUM_ACCOUNTS) {
-          registeredPlayer = new RegisteredPlayer(player).setPremiumUuid(player.getUniqueId());
+          registeredPlayer = new RegisteredPlayer(player).setPremiumUuid(premiumIdentity);
 
           try {
             this.playerDao.create(registeredPlayer);
@@ -609,30 +619,28 @@ public class LimboAuth {
             throw new SQLRuntimeException(e);
           }
         }
+      }
 
-        if (registeredPlayer == null || registeredPlayer.getHash().isEmpty()) {
-          // Due to the current connection state, which is set to LOGIN there, we cannot send the packets.
-          // We need to wait for the PLAY connection state to set.
-          this.postLoginTasks.put(player.getUniqueId(), () -> {
-            if (onlineMode) {
-              if (this.loginPremium != null) {
-                player.sendMessage(this.loginPremium);
-              }
-              if (this.loginPremiumTitle != null) {
-                player.showTitle(this.loginPremiumTitle);
-              }
-            } else {
-              if (this.loginFloodgate != null) {
-                player.sendMessage(this.loginFloodgate);
-              }
-              if (this.loginFloodgateTitle != null) {
-                player.showTitle(this.loginFloodgateTitle);
-              }
+      if (registeredPlayer == null || registeredPlayer.getHash().isEmpty() || linkedMojang && registeredPlayer.getTotpToken().isEmpty()) {
+        // Wait for PLAY before sending the login title.
+        this.postLoginTasks.put(player.getUniqueId(), () -> {
+          if (onlineMode) {
+            if (this.loginPremium != null) {
+              player.sendMessage(this.loginPremium);
             }
-          });
-
-          result = TaskEvent.Result.BYPASS;
-        }
+            if (this.loginPremiumTitle != null) {
+              player.showTitle(this.loginPremiumTitle);
+            }
+          } else {
+            if (this.loginFloodgate != null) {
+              player.sendMessage(this.loginFloodgate);
+            }
+            if (this.loginFloodgateTitle != null) {
+              player.showTitle(this.loginFloodgateTitle);
+            }
+          }
+        });
+        result = TaskEvent.Result.BYPASS;
       }
     }
 
@@ -648,6 +656,31 @@ public class LimboAuth {
     } else {
       Consumer<TaskEvent> eventConsumer = (event) -> this.sendPlayer(event, ((PreAuthorizationEvent) event).getPlayerInfo());
       eventManager.fire(new PreAuthorizationEvent(eventConsumer, result, player, registeredPlayer)).thenAcceptAsync(eventConsumer);
+    }
+  }
+
+  public void linkVerifiedMojangPlayer(Player player, RegisteredPlayer account) throws SQLException {
+    UUID verifiedId = AuthListener.getVerifiedMojangUuid(player);
+    if (verifiedId == null || account.getMojangUuid() != null || !player.getUniqueId().equals(account.getSavedUuid())) {
+      return;
+    }
+    RegisteredPlayer owner = AuthSessionHandler.fetchInfo(this.playerDao, verifiedId);
+    if (owner != null && !owner.getLowercaseNickname().equals(account.getLowercaseNickname())) {
+      throw new SQLException("The verified Minecraft identity is already linked to a different game profile");
+    }
+    this.storeMojangIdentity(account, verifiedId);
+  }
+
+  private void storeMojangIdentity(RegisteredPlayer account, UUID verifiedId) throws SQLException {
+    UpdateBuilder<RegisteredPlayer, String> update = this.playerDao.updateBuilder();
+    update.where().eq(RegisteredPlayer.LOWERCASE_NICKNAME_FIELD, account.getLowercaseNickname())
+        .and().eq(RegisteredPlayer.UUID_FIELD, account.getUuid())
+        .and().eq(RegisteredPlayer.HASH_FIELD, account.getHash())
+        .and().raw("COALESCE(" + RegisteredPlayer.PREMIUM_UUID_FIELD + ", '') = ?", new SelectArg(SqlType.STRING, account.getPremiumUuid()))
+        .and().raw("COALESCE(" + RegisteredPlayer.TOTP_TOKEN_FIELD + ", '') = ?", new SelectArg(SqlType.STRING, account.getTotpToken()));
+    update.updateColumnValue(RegisteredPlayer.PREMIUM_UUID_FIELD, verifiedId.toString());
+    if (update.update() != 1) {
+      throw new SQLException("The game profile changed while its Minecraft identity was verified");
     }
   }
 
@@ -729,6 +762,7 @@ public class LimboAuth {
       HttpResponse<String> response = this.client.send(
           HttpRequest.newBuilder()
               .uri(URI.create(String.format(Settings.IMP.MAIN.ISPREMIUM_AUTH_URL, URLEncoder.encode(nickname, StandardCharsets.UTF_8))))
+              .timeout(Duration.ofSeconds(4))
               .build(),
           HttpResponse.BodyHandlers.ofString()
       );

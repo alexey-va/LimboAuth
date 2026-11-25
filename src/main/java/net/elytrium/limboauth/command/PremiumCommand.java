@@ -27,6 +27,7 @@ import net.elytrium.commons.kyori.serialization.Serializer;
 import net.elytrium.limboauth.LimboAuth;
 import net.elytrium.limboauth.Settings;
 import net.elytrium.limboauth.handler.AuthSessionHandler;
+import net.elytrium.limboauth.listener.AuthListener;
 import net.elytrium.limboauth.model.RegisteredPlayer;
 import net.elytrium.limboauth.model.SQLRuntimeException;
 import net.kyori.adventure.text.Component;
@@ -71,10 +72,14 @@ public class PremiumCommand extends RatelimitedCommand {
           RegisteredPlayer player = AuthSessionHandler.fetchInfoLowercased(this.playerDao, usernameLowercase);
           if (player == null) {
             source.sendMessage(this.notRegistered);
-          } else if (player.getHash().isEmpty()) {
+          } else if (player.getHash().isEmpty() || (AuthListener.useSavedJavaProfiles() && player.getMojangUuid() != null)) {
             source.sendMessage(this.alreadyPremium);
           } else if (AuthSessionHandler.checkPassword(args[0], player, this.playerDao)) {
             if (this.plugin.isPremiumExternal(usernameLowercase).getState() == LimboAuth.PremiumState.PREMIUM_USERNAME) {
+              if (AuthListener.useSavedJavaProfiles()) {
+                source.sendMessage(Component.text("Подключитесь через официальный Minecraft и подтвердите вход паролем RusCrafting."));
+                return;
+              }
               try {
                 player.setHash("");
                 this.playerDao.update(player);

@@ -204,6 +204,29 @@ public class RegisteredPlayer {
     return this.premiumUuid == null ? "" : this.premiumUuid;
   }
 
+  public UUID getMojangUuid() {
+    UUID id = parseStoredUuid(this.getPremiumUuid());
+    return id != null && id.version() == 4 ? id : null;
+  }
+
+  public UUID getSavedUuid() {
+    return parseStoredUuid(this.getUuid());
+  }
+
+  private static UUID parseStoredUuid(String storedId) {
+    if (storedId.matches("[0-9a-fA-F]{32}")) {
+      storedId = storedId.replaceFirst("^(.{8})(.{4})(.{4})(.{4})(.{12})$", "$1-$2-$3-$4-$5");
+    }
+    if (storedId.length() != 36) {
+      return null;
+    }
+    try {
+      return UUID.fromString(storedId);
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
+  }
+
   public String getLoginIp() {
     return this.loginIp == null ? "" : this.loginIp;
   }
