@@ -59,8 +59,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - name: Check Minecraft 26.3 STATUS and plugin restart
-        uses: alexey-va/ProxyARC/.github/actions/limbo-velocity@8c5bc99e41600c1f595341875013a5f5547184c6
+      - name: Check Minecraft 26.3 STATUS, live reload and restart
+        uses: alexey-va/ProxyARC/.github/actions/limbo-velocity@67c2fd75e948524ce1c6749e6e317172f910a369
         with:
           plugin: limboauth
       - name: Retain Velocity logs
