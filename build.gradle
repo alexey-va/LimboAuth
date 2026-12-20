@@ -66,6 +66,10 @@ dependencies {
     implementation("org.bstats:bstats-velocity:$bstatsVersion")
 
     compileOnly("com.github.spotbugs:spotbugs-annotations:$spotbugsVersion")
+
+    if (!project.hasProperty("launcherTestJdbcJar")) {
+        testRuntimeOnly("com.mysql:mysql-connector-j:8.0.33") { transitive = false }
+    }
 }
 
 shadowJar {
