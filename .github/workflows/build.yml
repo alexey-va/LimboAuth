@@ -28,7 +28,9 @@ jobs:
         image: mysql:8.4
         env:
           MYSQL_DATABASE: launcher_fixture
-          MYSQL_ROOT_PASSWORD: disposable-launcher-fixture
+          MYSQL_ROOT_PASSWORD: disposable-launcher-root
+          MYSQL_USER: launcher_fixture
+          MYSQL_PASSWORD: disposable-launcher-fixture
         ports:
           - 3306/tcp
         options: >-
@@ -38,6 +40,8 @@ jobs:
           --health-retries=30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
@@ -46,6 +50,7 @@ jobs:
       - name: Check launcher dispatcher and MySQL storage
         env:
           LIMBOAUTH_TEST_MYSQL_PORT: ${{ job.services.mysql.ports['3306'] }}
+          LIMBOAUTH_TEST_MYSQL_USER: launcher_fixture
           LIMBOAUTH_TEST_MYSQL_PASSWORD: disposable-launcher-fixture
         run: |
           test -n "$LIMBOAUTH_TEST_MYSQL_PORT"

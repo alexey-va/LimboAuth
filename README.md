@@ -14,6 +14,18 @@ Auth System built in virtual server (Limbo). \
 
 Test server: [``ely.su``](https://hotmc.ru/minecraft-server-203216)
 
+## RusCrafting checks
+
+Run `./gradlew --no-daemon check shadowJar` on Java 21. CI also runs the
+launcher checks on a fresh MySQL 8.4 database named `launcher_fixture`.
+For a local run, set `LIMBOAUTH_TEST_MYSQL_PORT`, `LIMBOAUTH_TEST_MYSQL_USER`
+and `LIMBOAUTH_TEST_MYSQL_PASSWORD` for a disposable database on loopback.
+Grant the user access only to that database.
+
+CI starts the built plugin on Velocity with Java 25, sends a Minecraft 26.3
+status request and checks the reload command before and after a restart.
+This smoke test does not log in a player.
+
 ## See also
 
 - [LimboFilter](https://github.com/Elytrium/LimboFilter) - Most powerful bot filtering solution for Minecraft proxies. Built with [LimboAPI](https://github.com/Elytrium/LimboAPI).

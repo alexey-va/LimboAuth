@@ -115,9 +115,10 @@ public final class LauncherSessionCheck {
     String url = "jdbc:mysql://127.0.0.1:" + port + "/launcher_fixture?allowPublicKeyRetrieval=true&useSSL=false";
     byte[] key = new byte[32];
     Arrays.fill(key, (byte) 0x41);
+    String user = System.getenv().getOrDefault("LIMBOAUTH_TEST_MYSQL_USER", "root");
     String password = System.getenv().getOrDefault("LIMBOAUTH_TEST_MYSQL_PASSWORD", "");
-    try (Connection sql = DriverManager.getConnection(url, "root", password);
-        JdbcPooledConnectionSource pool = new JdbcPooledConnectionSource(url, "root", password)) {
+    try (Connection sql = DriverManager.getConnection(url, user, password);
+        JdbcPooledConnectionSource pool = new JdbcPooledConnectionSource(url, user, password)) {
       try (var statement = sql.createStatement()) {
         // Require a new, isolated schema. An existing table aborts the fixture without changing it.
         statement.execute("CREATE TABLE AUTH (LOWERCASENICKNAME VARCHAR(16) PRIMARY KEY,NICKNAME VARCHAR(16),UUID VARCHAR(36),"
