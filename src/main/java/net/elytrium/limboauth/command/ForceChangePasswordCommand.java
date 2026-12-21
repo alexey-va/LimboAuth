@@ -87,6 +87,7 @@ public class ForceChangePasswordCommand extends RatelimitedCommand {
         UpdateBuilder<RegisteredPlayer, String> updateBuilder = this.playerDao.updateBuilder();
         updateBuilder.where().eq(RegisteredPlayer.LOWERCASE_NICKNAME_FIELD, nicknameLowercased);
         updateBuilder.updateColumnValue(RegisteredPlayer.HASH_FIELD, newHash);
+        updateBuilder.updateColumnValue(RegisteredPlayer.TOKEN_ISSUED_AT_FIELD, System.currentTimeMillis());
         updateBuilder.update();
 
         this.plugin.removePlayerFromCacheLowercased(nicknameLowercased);

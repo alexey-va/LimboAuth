@@ -52,6 +52,7 @@ public final class LauncherSessionService implements AutoCloseable {
   public static final String MARKER = "ruscrafting:launcher_join";
   private static final String PATH = "/session/minecraft/hasJoined";
   private static final URI LOCAL = URI.create("http://127.0.0.1:25586" + PATH);
+  private static final URI GTNH = URI.create("http://127.0.0.1:26023" + PATH);
   private static final URI MOJANG = URI.create("https://sessionserver.mojang.com" + PATH);
   private static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9_]{1,16}");
   private static final Pattern SERVER_ID = Pattern.compile("-?[0-9a-f]{1,40}");
@@ -76,6 +77,14 @@ public final class LauncherSessionService implements AutoCloseable {
     this(MOJANG, store, store.enabled(), logger);
   }
 
+  public LauncherSessionService(GtnhJoinStore store, Logger logger) {
+    this(MOJANG, store, true, logger);
+  }
+
+  public String launcherHost() {
+    return this.lookup instanceof GtnhJoinStore ? "launcher-gtnh.rus-crafting.ru" : LAUNCHER_HOST;
+  }
+
   LauncherSessionService(URI mojang, ClaimLookup lookup, boolean launcherEnabled, Logger logger) {
     this.mojang = mojang;
     this.lookup = lookup;
@@ -84,8 +93,13 @@ public final class LauncherSessionService implements AutoCloseable {
   }
 
   public void startIfConfigured() throws IOException {
-    if (LOCAL.toString().equals(System.getProperty("mojang.sessionserver"))) {
-      this.start(new InetSocketAddress(LOCAL.getHost(), LOCAL.getPort()));
+    URI local = this.lookup instanceof GtnhJoinStore ? GTNH : LOCAL;
+    String configured = System.getProperty("mojang.sessionserver");
+    if (GTNH.toString().equals(configured) != (local == GTNH)) {
+      throw new IOException("Incomplete GTNH login configuration");
+    }
+    if (local.toString().equals(configured)) {
+      this.start(new InetSocketAddress(local.getHost(), local.getPort()));
       this.logger.info("Local Minecraft session service started. Launcher authentication enabled={}", this.launcherEnabled);
     }
   }
@@ -138,7 +152,7 @@ public final class LauncherSessionService implements AutoCloseable {
             send(exchange, 200, profile(identity, marker).toString().getBytes(StandardCharsets.UTF_8));
             return;
           }
-        } catch (SQLException | RuntimeException e) {
+        } catch (IOException | SQLException | RuntimeException e) {
           this.warn("Launcher session lookup unavailable");
         } finally {
           this.claimRequests.release();
@@ -274,12 +288,16 @@ public final class LauncherSessionService implements AutoCloseable {
     this.proofs.invalidateAll();
   }
 
-  public record Identity(String username, UUID uuid) {
+  public record Identity(String username, UUID uuid, GtnhJoinStore.Link pendingLink) {
+
+    public Identity(String username, UUID uuid) {
+      this(username, uuid, null);
+    }
 
   }
 
   @FunctionalInterface
   public interface ClaimLookup {
-    Identity claim(String username, String serverId) throws SQLException;
+    Identity claim(String username, String serverId) throws IOException, SQLException;
   }
 }

@@ -28,6 +28,7 @@ import dev.samstevens.totp.code.DefaultCodeVerifier;
 import dev.samstevens.totp.time.SystemTimeProvider;
 import io.netty.buffer.ByteBuf;
 import io.whitfin.siphash.SipHasher;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.text.MessageFormat;
@@ -119,13 +120,15 @@ public class AuthSessionHandler implements LimboSessionHandler {
   private boolean totpState;
   private String tempPassword;
   private boolean tokenReceived;
+  private boolean confirmedLocally;
 
   public AuthSessionHandler(Dao<RegisteredPlayer, String> playerDao, Player proxyPlayer, LimboAuth plugin, @Nullable RegisteredPlayer playerInfo) {
     this.playerDao = playerDao;
     this.proxyPlayer = proxyPlayer;
     this.plugin = plugin;
     this.playerInfo = playerInfo;
-    this.acceptModSession = Settings.IMP.MAIN.MOD.ENABLED && !AuthListener.requiresFreshPassword(proxyPlayer);
+    this.acceptModSession = Settings.IMP.MAIN.MOD.ENABLED && !AuthListener.requiresFreshPassword(proxyPlayer)
+        && AuthListener.pendingLink(proxyPlayer) == null;
     this.loginOnlyByMod = this.acceptModSession && Settings.IMP.MAIN.MOD.LOGIN_ONLY_BY_MOD;
   }
 
@@ -225,6 +228,7 @@ public class AuthSessionHandler implements LimboSessionHandler {
           try {
             this.playerDao.create(registeredPlayer);
             this.playerInfo = registeredPlayer;
+            this.confirmedLocally = true;
           } catch (SQLException e) {
             this.proxyPlayer.disconnect(databaseErrorKick);
             throw new SQLRuntimeException(e);
@@ -438,6 +442,7 @@ public class AuthSessionHandler implements LimboSessionHandler {
       this.proxyPlayer.disconnect(databaseErrorKick);
       throw new SQLRuntimeException(e);
     }
+    this.confirmedLocally = true;
     this.finishLogin();
   }
 
@@ -465,7 +470,17 @@ public class AuthSessionHandler implements LimboSessionHandler {
       e.printStackTrace();
     }
 
-    this.plugin.cacheAuthUser(this.proxyPlayer);
+    var pending = AuthListener.pendingLink(this.proxyPlayer);
+    if (pending == null) {
+      this.plugin.cacheAuthUser(this.proxyPlayer);
+    } else if (this.confirmedLocally && this.playerInfo != null) {
+      try {
+        pending.remember(this.playerInfo);
+      } catch (IOException e) {
+        this.proxyPlayer.disconnect(databaseErrorKick);
+        return;
+      }
+    }
     this.player.disconnect();
   }
 

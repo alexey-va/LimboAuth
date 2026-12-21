@@ -26,6 +26,25 @@ CI starts the built plugin on Velocity with Java 25, sends a Minecraft 26.3
 status request and checks the reload command before and after a restart.
 This smoke test does not log in a player.
 
+### GTNH
+
+The separate GTNH proxy uses a local session dispatcher on loopback port
+26023. Set `RUSCRAFTING_GTNH_JOINS=/run/ruscrafting-gtnh-joins` and
+`-Dmojang.sessionserver=http://127.0.0.1:26023/session/minecraft/hasJoined`
+together. Include `limboauth` in LimboAPI's `pre-limbo-profile-request-plugins`
+so the profile is checked before the Limbo login callback. Keep the existing
+GTNH H2 database and forwarding mode. Classic uses its own dispatcher.
+
+The launcher supplies a one-use proof for each connection. A confirmed
+Microsoft profile must match the saved premium identity. Players with a
+local GTNH password confirm it on their first login. New non-premium names
+complete local registration once. An account with local TOTP still uses
+the normal password and code prompt. Local links are kept in
+`plugins/limboauth/launcher-links`. A password change or a new registration
+requires confirmation again. Old accounts without a reliable registration
+time keep the password prompt. Profiles without a saved UUID need a regular
+login to populate it first.
+
 ## See also
 
 - [LimboFilter](https://github.com/Elytrium/LimboFilter) - Most powerful bot filtering solution for Minecraft proxies. Built with [LimboAPI](https://github.com/Elytrium/LimboAPI).

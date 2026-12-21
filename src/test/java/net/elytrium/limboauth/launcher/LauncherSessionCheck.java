@@ -53,6 +53,7 @@ public final class LauncherSessionCheck {
 
   public static void main(String[] args) throws Exception {
     checkDispatcher();
+    GtnhJoinCheck.run();
     String port = System.getenv("LIMBOAUTH_TEST_MYSQL_PORT");
     if (port != null) {
       checkMysql(Integer.parseInt(port));

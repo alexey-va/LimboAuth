@@ -54,6 +54,7 @@ import net.elytrium.limboauth.LimboAuth.PremiumState;
 import net.elytrium.limboauth.Settings;
 import net.elytrium.limboauth.floodgate.FloodgateApiHolder;
 import net.elytrium.limboauth.handler.AuthSessionHandler;
+import net.elytrium.limboauth.launcher.GtnhJoinStore;
 import net.elytrium.limboauth.model.RegisteredPlayer;
 import net.elytrium.limboauth.model.SQLRuntimeException;
 import net.kyori.adventure.text.Component;
@@ -206,6 +207,10 @@ public class AuthListener {
     return getConnection(player).getChannel().attr(VERIFIED_MOJANG_UUID).get();
   }
 
+  public static GtnhJoinStore.Link pendingLink(Player player) {
+    return LauncherLogin.pendingLink(player);
+  }
+
   public static boolean requiresFreshPassword(Player player) {
     return Boolean.TRUE.equals(getConnection(player).getChannel().attr(REQUIRE_FRESH_AUTH).get());
   }
@@ -268,7 +273,9 @@ public class AuthListener {
     }
     if (this.launcher.handles(event.getPlayer())) {
       if (!this.launcher.authenticated(event.getPlayer())) {
-        event.getPlayer().disconnect(LauncherLogin.DENIED);
+        this.launcher.reject(event.getPlayer());
+      } else if (pendingLink(event.getPlayer()) != null) {
+        event.addOnJoinCallback(() -> this.plugin.authPlayer(event.getPlayer()));
       }
       // Keep other plugins' Limbo callbacks. This connection must never seed the ordinary IP login cache.
       return;

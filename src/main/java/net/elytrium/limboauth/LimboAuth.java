@@ -112,6 +112,7 @@ import net.elytrium.limboauth.event.PreRegisterEvent;
 import net.elytrium.limboauth.event.TaskEvent;
 import net.elytrium.limboauth.floodgate.FloodgateApiHolder;
 import net.elytrium.limboauth.handler.AuthSessionHandler;
+import net.elytrium.limboauth.launcher.GtnhJoinStore;
 import net.elytrium.limboauth.launcher.LauncherJoinStore;
 import net.elytrium.limboauth.launcher.LauncherSessionService;
 import net.elytrium.limboauth.listener.AuthListener;
@@ -198,8 +199,14 @@ public class LimboAuth {
   @Inject
   public LimboAuth(Logger logger, ProxyServer server, Metrics.Factory metricsFactory, @DataDirectory Path dataDirectory) {
     setLogger(logger);
-    LauncherJoinStore joins = new LauncherJoinStore(() -> this.connectionSource, System.getenv("RUSCRAFTING_GAME_PROOF_KEY"));
-    this.launcherSessions = new LauncherSessionService(joins, logger);
+    if (GtnhJoinStore.DIRECTORY.equals(System.getenv("RUSCRAFTING_GTNH_JOINS"))) {
+      GtnhJoinStore joins = new GtnhJoinStore(dataDirectory, name -> AuthSessionHandler.fetchInfo(this.playerDao, name),
+          id -> AuthSessionHandler.fetchInfo(this.playerDao, id), this::isPremiumExternal);
+      this.launcherSessions = new LauncherSessionService(joins, logger);
+    } else {
+      LauncherJoinStore joins = new LauncherJoinStore(() -> this.connectionSource, System.getenv("RUSCRAFTING_GAME_PROOF_KEY"));
+      this.launcherSessions = new LauncherSessionService(joins, logger);
+    }
 
     this.server = server;
     this.metricsFactory = metricsFactory;
@@ -585,7 +592,14 @@ public class LimboAuth {
 
     RegisteredPlayer registeredPlayer = AuthSessionHandler.fetchInfo(this.playerDao, nickname);
 
-    boolean onlineMode = player.isOnlineMode();
+    // A verified launcher session is not a Microsoft session. First link needs a local password.
+    boolean linking = AuthListener.pendingLink(player) != null;
+    if (linking && registeredPlayer != null && (registeredPlayer.getHash().isEmpty()
+        || !player.getUniqueId().equals(registeredPlayer.getSavedUuid()))) {
+      player.disconnect(this.reconnectKick);
+      return;
+    }
+    boolean onlineMode = player.isOnlineMode() && !linking;
     if (!onlineMode && AuthListener.requiresFreshPassword(player)
         && (registeredPlayer == null || registeredPlayer.getHash().isEmpty() || !player.getUniqueId().equals(registeredPlayer.getSavedUuid()))) {
       player.disconnect(this.reconnectKick);
@@ -689,6 +703,10 @@ public class LimboAuth {
 
     switch (event.getResult()) {
       case BYPASS: {
+        if (AuthListener.pendingLink(player) != null) {
+          player.disconnect(this.reconnectKick);
+          return;
+        }
         try {
           this.cacheAuthUser(player);
           try {

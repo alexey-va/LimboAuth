@@ -28,6 +28,7 @@ import io.netty.util.Attribute;
 import io.netty.util.AttributeKey;
 import java.net.InetSocketAddress;
 import java.util.List;
+import net.elytrium.limboauth.launcher.GtnhJoinStore;
 import net.elytrium.limboauth.launcher.LauncherSessionService;
 import net.elytrium.limboauth.launcher.LauncherSessionService.Identity;
 import net.kyori.adventure.text.Component;
@@ -45,7 +46,7 @@ final class LauncherLogin {
   }
 
   boolean preLogin(PreLoginEvent event) {
-    if (!ownHost(event.getConnection())) {
+    if (!this.ownHost(event.getConnection())) {
       return false;
     }
     if (event.getResult().isForceOfflineMode() || !this.sessions.expectLauncher(event.getUsername())) {
@@ -62,7 +63,7 @@ final class LauncherLogin {
     GameProfile profile = event.getOriginalProfile();
     List<GameProfile.Property> properties = profile.getProperties();
     List<GameProfile.Property> markers = properties.stream().filter(LauncherLogin::isMarker).toList();
-    if (!ownHost(inbound) && markers.isEmpty()) {
+    if (!this.ownHost(inbound) && markers.isEmpty()) {
       return false;
     }
     if (!markers.isEmpty()) {
@@ -71,7 +72,7 @@ final class LauncherLogin {
     Attribute<Attempt> attr = attribute(inbound);
     Attempt attempt = attr.get();
     Identity proof = markers.size() == 1 ? this.sessions.consumeProof(markers.get(0).getValue()) : null;
-    if (ownHost(inbound) && event.isOnlineMode() && attempt != null && attempt.username().equals(profile.getName())) {
+    if (this.ownHost(inbound) && event.isOnlineMode() && attempt != null && attempt.username().equals(profile.getName())) {
       // LimboAPI can fire a second profile event for the same channel after its login tasks.
       if (proof == null && markers.isEmpty()) {
         proof = attempt.identity();
@@ -93,18 +94,30 @@ final class LauncherLogin {
   }
 
   boolean handles(Player player) {
-    return ownHost(player) || attribute(player).get() != null;
+    return this.ownHost(player) || attribute(player).get() != null;
   }
 
   boolean authenticated(Player player) {
     Attempt attempt = attribute(player).get();
-    return ownHost(player) && player.isOnlineMode() && attempt != null && attempt.identity() != null
+    return this.ownHost(player) && player.isOnlineMode() && attempt != null && attempt.identity() != null
         && attempt.identity().uuid().equals(player.getUniqueId()) && attempt.identity().username().equals(player.getUsername());
   }
 
-  private static boolean ownHost(InboundConnection connection) {
+  void reject(Player player) {
+    // A later profile event must not revive a login which missed the pre-Limbo check.
+    attribute(player).set(REJECTED);
+    player.disconnect(DENIED);
+  }
+
+  static GtnhJoinStore.Link pendingLink(Player player) {
+    Attempt attempt = attribute(player).get();
+    return attempt != null && attempt.identity() != null ? attempt.identity().pendingLink() : null;
+  }
+
+  private boolean ownHost(InboundConnection connection) {
     String host = connection.getVirtualHost().map(InetSocketAddress::getHostString).orElse("");
-    return LauncherSessionService.LAUNCHER_HOST.equalsIgnoreCase(host) || (LauncherSessionService.LAUNCHER_HOST + ".").equalsIgnoreCase(host);
+    String expected = this.sessions.launcherHost();
+    return expected.equalsIgnoreCase(host) || (expected + ".").equalsIgnoreCase(host);
   }
 
   private static Attribute<Attempt> attribute(InboundConnection inbound) {
