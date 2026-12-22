@@ -10,7 +10,7 @@ plugins {
 }
 
 setGroup("net.elytrium")
-setVersion("1.1.14+ruscrafting.4")
+setVersion("1.1.14+ruscrafting.5")
 
 java {
     setSourceCompatibility(JavaVersion.VERSION_17)
@@ -67,6 +67,7 @@ dependencies {
 
     compileOnly("com.github.spotbugs:spotbugs-annotations:$spotbugsVersion")
 
+    testRuntimeOnly("com.h2database:h2:2.1.214") // Same version as BaseLibrary.H2_V2.
     if (!project.hasProperty("launcherTestJdbcJar")) {
         testRuntimeOnly("com.mysql:mysql-connector-j:8.0.33") { transitive = false }
     }

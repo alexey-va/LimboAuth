@@ -29,6 +29,7 @@ import dev.samstevens.totp.time.SystemTimeProvider;
 import io.netty.buffer.ByteBuf;
 import io.whitfin.siphash.SipHasher;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.text.MessageFormat;
@@ -37,16 +38,17 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
 import net.elytrium.commons.kyori.serialization.Serializer;
 import net.elytrium.limboapi.api.Limbo;
 import net.elytrium.limboapi.api.LimboSessionHandler;
 import net.elytrium.limboapi.api.player.LimboPlayer;
 import net.elytrium.limboauth.LimboAuth;
 import net.elytrium.limboauth.Settings;
+import net.elytrium.limboauth.dependencies.DatabaseLibrary;
 import net.elytrium.limboauth.event.PostAuthorizationEvent;
 import net.elytrium.limboauth.event.PostRegisterEvent;
 import net.elytrium.limboauth.event.TaskEvent;
+import net.elytrium.limboauth.launcher.GtnhJoinStore.Link;
 import net.elytrium.limboauth.listener.AuthListener;
 import net.elytrium.limboauth.migration.MigrationHash;
 import net.elytrium.limboauth.model.RegisteredPlayer;
@@ -55,6 +57,7 @@ import net.kyori.adventure.bossbar.BossBar;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.title.Title;
 import org.checkerframework.checker.nullness.qual.Nullable;
+import org.slf4j.LoggerFactory;
 
 public class AuthSessionHandler implements LimboSessionHandler {
 
@@ -109,6 +112,8 @@ public class AuthSessionHandler implements LimboSessionHandler {
   );
   private final boolean acceptModSession;
   private final boolean loginOnlyByMod;
+  @Nullable
+  private final Link launcherRegistration;
 
   @Nullable
   private RegisteredPlayer playerInfo;
@@ -127,8 +132,10 @@ public class AuthSessionHandler implements LimboSessionHandler {
     this.proxyPlayer = proxyPlayer;
     this.plugin = plugin;
     this.playerInfo = playerInfo;
-    this.acceptModSession = Settings.IMP.MAIN.MOD.ENABLED && !AuthListener.requiresFreshPassword(proxyPlayer)
-        && AuthListener.pendingLink(proxyPlayer) == null;
+    var pending = AuthListener.pendingLink(proxyPlayer);
+    this.launcherRegistration = playerInfo == null && pending != null && pending.newProfile()
+        && Settings.IMP.DATABASE.STORAGE_TYPE == DatabaseLibrary.H2 ? pending : null;
+    this.acceptModSession = Settings.IMP.MAIN.MOD.ENABLED && !AuthListener.requiresFreshPassword(proxyPlayer) && pending == null;
     this.loginOnlyByMod = this.acceptModSession && Settings.IMP.MAIN.MOD.LOGIN_ONLY_BY_MOD;
   }
 
@@ -146,24 +153,9 @@ public class AuthSessionHandler implements LimboSessionHandler {
 
     if (this.playerInfo == null) {
       try {
-        String ip = this.proxyPlayer.getRemoteAddress().getAddress().getHostAddress();
-        List<RegisteredPlayer> alreadyRegistered = this.playerDao.queryForEq(RegisteredPlayer.IP_FIELD, ip);
-        if (alreadyRegistered != null) {
-          int sizeOfValidRegistrations = alreadyRegistered.size();
-          if (Settings.IMP.MAIN.IP_LIMIT_VALID_TIME > 0) {
-            for (RegisteredPlayer registeredPlayer : alreadyRegistered.stream()
-                .filter(registeredPlayer -> registeredPlayer.getRegDate() < System.currentTimeMillis() - Settings.IMP.MAIN.IP_LIMIT_VALID_TIME)
-                .collect(Collectors.toList())) {
-              registeredPlayer.setIP("");
-              this.playerDao.update(registeredPlayer);
-              --sizeOfValidRegistrations;
-            }
-          }
-
-          if (sizeOfValidRegistrations >= Settings.IMP.MAIN.IP_LIMIT_REGISTRATIONS) {
-            this.proxyPlayer.disconnect(ipLimitKick);
-            return;
-          }
+        if (this.launcherRegistration == null && !registrationAllowed(this.playerDao, this.proxyPlayer.getRemoteAddress().getAddress().getHostAddress())) {
+          this.proxyPlayer.disconnect(ipLimitKick);
+          return;
         }
       } catch (SQLException e) {
         this.proxyPlayer.disconnect(databaseErrorKick);
@@ -180,7 +172,7 @@ public class AuthSessionHandler implements LimboSessionHandler {
       this.plugin.addAuthenticatingPlayer(player.getProxyPlayer().getUsername(), this);
     }
 
-    boolean bossBarEnabled = !this.loginOnlyByMod && Settings.IMP.MAIN.ENABLE_BOSSBAR;
+    boolean bossBarEnabled = this.launcherRegistration == null && !this.loginOnlyByMod && Settings.IMP.MAIN.ENABLE_BOSSBAR;
     int authTime = Settings.IMP.MAIN.AUTH_TIME;
     float multiplier = 1000.0F / authTime;
     this.authMainTask = this.player.getScheduledExecutor().scheduleWithFixedDelay(() -> {
@@ -200,14 +192,68 @@ public class AuthSessionHandler implements LimboSessionHandler {
       this.proxyPlayer.showBossBar(this.bossBar);
     }
 
-    if (!this.loginOnlyByMod) {
+    if (this.launcherRegistration != null) {
+      InetSocketAddress address = this.proxyPlayer.getRemoteAddress();
+      if (!LimboAuth.RATELIMITER.attempt(address.getAddress())) {
+        this.proxyPlayer.disconnect(ratelimited);
+        return;
+      }
+      String username = this.proxyPlayer.getUsername();
+      this.plugin.getServer().getScheduler().buildTask(this.plugin, () -> this.registerLauncherProfile(username, address)).schedule();
+    } else if (!this.loginOnlyByMod) {
       this.sendMessage(true);
     }
   }
 
+  public static boolean registrationAllowed(Dao<RegisteredPlayer, String> accounts, String ip) throws SQLException {
+    long lifetime = Settings.IMP.MAIN.IP_LIMIT_VALID_TIME;
+    if (lifetime > 0) {
+      // Expire only this address. A stale whole-row update could undo a concurrent password or TOTP change.
+      var expired = accounts.updateBuilder();
+      expired.updateColumnValue(RegisteredPlayer.IP_FIELD, "");
+      var where = expired.where();
+      where.and(where.eq(RegisteredPlayer.IP_FIELD, ip),
+          where.or(where.lt(RegisteredPlayer.REG_DATE_FIELD, System.currentTimeMillis() - lifetime), where.isNull(RegisteredPlayer.REG_DATE_FIELD)));
+      expired.update();
+    }
+    return accounts.queryBuilder().where().eq(RegisteredPlayer.IP_FIELD, ip).countOf() < Settings.IMP.MAIN.IP_LIMIT_REGISTRATIONS;
+  }
+
+  private void registerLauncherProfile(String username, InetSocketAddress address) {
+    try {
+      if (!registrationAllowed(this.playerDao, address.getAddress().getHostAddress())) {
+        this.proxyPlayer.disconnect(ipLimitKick);
+        return;
+      }
+      if (!this.isCurrentLauncherRegistration()) {
+        this.proxyPlayer.disconnect(databaseErrorKick);
+        return;
+      }
+      RegisteredPlayer account = this.launcherRegistration.register(this.playerDao, username, address);
+      this.player.getScheduledExecutor().execute(() -> {
+        if (!this.isCurrentLauncherRegistration()) {
+          this.proxyPlayer.disconnect(databaseErrorKick);
+          return;
+        }
+        this.playerInfo = account;
+        this.postRegister();
+      });
+    } catch (SQLException | RuntimeException failure) {
+      LoggerFactory.getLogger(AuthSessionHandler.class).warn("GTNH launcher registration failed ({})",
+          (failure.getCause() == null ? failure : failure.getCause()).getClass().getSimpleName());
+      this.proxyPlayer.disconnect(databaseErrorKick);
+    }
+  }
+
+  private boolean isCurrentLauncherRegistration() {
+    return this.proxyPlayer.isActive() && this.proxyPlayer.isOnlineMode() && this.plugin.getPlayerDao() == this.playerDao
+        && this.launcherRegistration == AuthListener.pendingLink(this.proxyPlayer)
+        && this.launcherRegistration.localId().equals(this.proxyPlayer.getUniqueId());
+  }
+
   @Override
   public void onChat(String message) {
-    if (this.loginOnlyByMod) {
+    if (this.loginOnlyByMod || this.launcherRegistration != null) {
       return;
     }
 
@@ -241,9 +287,7 @@ public class AuthSessionHandler implements LimboSessionHandler {
             this.proxyPlayer.showTitle(registerSuccessfulTitle);
           }
 
-          this.plugin.getServer().getEventManager()
-              .fire(new PostRegisterEvent(this::finishAuth, this.player, this.playerInfo, this.tempPassword))
-              .thenAcceptAsync(this::finishAuth);
+          this.postRegister();
         }
 
         // {@code return} placed here (not above), because
@@ -435,6 +479,12 @@ public class AuthSessionHandler implements LimboSessionHandler {
         .thenAcceptAsync(this::finishAuth);
   }
 
+  private void postRegister() {
+    this.plugin.getServer().getEventManager()
+        .fire(new PostRegisterEvent(this::finishAuth, this.player, this.playerInfo, this.tempPassword))
+        .thenAcceptAsync(this::finishAuth);
+  }
+
   private void finishPasswordLogin() {
     try {
       this.plugin.linkVerifiedMojangPlayer(this.proxyPlayer, this.playerInfo);
@@ -460,6 +510,16 @@ public class AuthSessionHandler implements LimboSessionHandler {
   private void finishAuth() {
     if (Settings.IMP.MAIN.CRACKED_TITLE_SETTINGS.CLEAR_AFTER_LOGIN) {
       this.proxyPlayer.clearTitle();
+    }
+
+    if (this.launcherRegistration != null) {
+      // The insert already committed both login fields and the link. Never seed an ordinary IP or mod session.
+      if (this.playerInfo != null && this.isCurrentLauncherRegistration()) {
+        this.player.disconnect();
+      } else {
+        this.proxyPlayer.disconnect(databaseErrorKick);
+      }
+      return;
     }
 
     try {

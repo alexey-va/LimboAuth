@@ -18,15 +18,23 @@
 package net.elytrium.limboauth.launcher;
 
 import com.google.gson.JsonObject;
+import com.j256.ormlite.dao.Dao;
+import com.j256.ormlite.dao.DaoManager;
+import com.j256.ormlite.jdbc.JdbcPooledConnectionSource;
+import com.j256.ormlite.table.TableUtils;
 import com.velocitypowered.api.util.UuidUtils;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.sql.SQLException;
 import java.util.Comparator;
 import java.util.UUID;
 import net.elytrium.limboauth.LimboAuth.PremiumResponse;
 import net.elytrium.limboauth.LimboAuth.PremiumState;
+import net.elytrium.limboauth.Settings;
+import net.elytrium.limboauth.handler.AuthSessionHandler;
 import net.elytrium.limboauth.launcher.LauncherSessionService.Identity;
 import net.elytrium.limboauth.model.RegisteredPlayer;
 
@@ -49,11 +57,12 @@ final class GtnhJoinCheck {
         id -> this.owner, name -> this.official);
   }
 
-  static void run() throws IOException {
+  static void run() throws Exception {
     Path root = Files.createTempDirectory("gtnh-check");
     try {
       GtnhJoinCheck test = new GtnhJoinCheck(root);
       test.checkPremium();
+      test.checkRegistration();
       test.checkPassword();
       test.checkReceipt();
     } finally {
@@ -88,13 +97,78 @@ final class GtnhJoinCheck {
     check(this.claim(null) == null, "unavailable premium check");
   }
 
+  private void checkRegistration() throws Exception {
+    Settings.IMP.MAIN = new Settings.MAIN();
+    this.official = new PremiumResponse(PremiumState.CRACKED);
+    this.write(null, ID, NAME, 0, 15000);
+    check(!this.store.claim(NAME, ID).pendingLink().newProfile(), "unknown portal generation needs local registration");
+    check(!this.claim(MOJANG).pendingLink().newProfile(), "a Microsoft identity is not a new offline profile");
+    var pending = this.claim(null).pendingLink();
+    check(pending.newProfile() && LOCAL.equals(pending.localId()), "verified non-premium profile");
+    InetSocketAddress address = new InetSocketAddress("127.0.0.1", 26012);
+    try (var source = new JdbcPooledConnectionSource("jdbc:h2:mem:gtnh")) {
+      TableUtils.createTable(source, RegisteredPlayer.class);
+      Dao<RegisteredPlayer, String> accounts = DaoManager.createDao(source, RegisteredPlayer.class);
+      // Another registration won between the claim and the insert. It must not be linked or overwritten.
+      RegisteredPlayer winner = new RegisteredPlayer(NAME, LOCAL, address).setHash("fixture").setTotpToken("fixture");
+      accounts.create(winner);
+      try {
+        pending.register(accounts, NAME, address);
+        throw new AssertionError("existing account accepted");
+      } catch (SQLException expected) {
+        RegisteredPlayer original = accounts.queryForId("fixture");
+        check("fixture".equals(original.getHash()) && "fixture".equals(original.getTotpToken()) && !Files.exists(pending.path()),
+            "existing local credentials preserved");
+      }
+      accounts.delete(winner);
+
+      Path blocked = Files.createFile(this.directory.resolve("links"));
+      try {
+        pending.register(accounts, NAME, address);
+        throw new AssertionError("link failure accepted");
+      } catch (SQLException expected) {
+        check(accounts.countOf() == 0, "link failure rolls back the insert");
+      }
+      Files.delete(blocked);
+      pending.register(accounts, NAME, address);
+      this.account = accounts.queryForId("fixture");
+      check(accounts.countOf() == 1 && this.account.getHash().startsWith("$2") && this.account.getHash().length() == 60
+          && this.account.getPremiumUuid().isEmpty() && this.account.getTotpToken().isEmpty() && "127.0.0.1".equals(this.account.getIP())
+          && pending.matches(this.account), "new local account and durable launcher link");
+      check(new Identity(NAME, LOCAL).equals(this.claim(null)), "verified reconnect needs no local password");
+      this.write(null, ID, NAME, 11, 15000);
+      check(!this.store.claim(NAME, ID).pendingLink().newProfile(), "replacement portal account must not relink");
+      checkRegistrationLimit(accounts);
+      Files.delete(pending.path());
+      this.account = null;
+    }
+  }
+
+  private static void checkRegistrationLimit(Dao<RegisteredPlayer, String> accounts) throws SQLException {
+    String ip = "127.0.0.2";
+    accounts.create(new RegisteredPlayer("Expired", UUID.randomUUID().toString(), ip).setRegDate(1L));
+    accounts.create(new RegisteredPlayer("Legacy", UUID.randomUUID().toString(), ip).setRegDate(null));
+    accounts.create(new RegisteredPlayer("Elsewhere", UUID.randomUUID().toString(), "127.0.0.3").setRegDate(1L));
+    Settings.IMP.MAIN.IP_LIMIT_REGISTRATIONS = 1;
+    Settings.IMP.MAIN.IP_LIMIT_VALID_TIME = 0;
+    check(!AuthSessionHandler.registrationAllowed(accounts, ip), "no expiry means all registrations count");
+    accounts.update(accounts.queryForId("expired").setHash("rotated").setTotpToken("enrolled").setTokenIssuedAt(42L));
+    Settings.IMP.MAIN.IP_LIMIT_VALID_TIME = 21600000;
+    check(AuthSessionHandler.registrationAllowed(accounts, ip), "expired registrations no longer count");
+    RegisteredPlayer expired = accounts.queryForId("expired");
+    check(expired.getIP().isEmpty() && accounts.queryForId("legacy").getIP().isEmpty() && "rotated".equals(expired.getHash())
+        && "enrolled".equals(expired.getTotpToken()) && expired.getTokenIssuedAt() == 42L, "IP expiry preserves credentials");
+    check("127.0.0.3".equals(accounts.queryForId("elsewhere").getIP()), "other addresses stay intact");
+    check(!AuthSessionHandler.registrationAllowed(accounts, "127.0.0.1"), "recent registration still counts");
+  }
+
   private void checkPassword() throws IOException {
     this.official = new PremiumResponse(PremiumState.CRACKED);
     Identity first = this.claim(null);
     check(first != null && first.pendingLink() != null && LOCAL.equals(first.uuid()), "local registration");
     this.account = new RegisteredPlayer(NAME, LOCAL.toString(), "127.0.0.1").setHash("fixture").setRegDate(1L).setTokenIssuedAt(2L);
     Identity pending = this.claim(null);
-    check(pending != null && pending.pendingLink() != null && LOCAL.equals(pending.uuid()), "local login before linking");
+    check(pending != null && !pending.pendingLink().newProfile() && LOCAL.equals(pending.uuid()), "local login before linking");
     pending.pendingLink().remember(this.account);
     check(new Identity(NAME, LOCAL).equals(this.claim(null)), "next confirmed launcher join");
     this.account.setTotpToken("fixture");

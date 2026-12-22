@@ -19,8 +19,11 @@ package net.elytrium.limboauth.launcher;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.j256.ormlite.dao.Dao;
+import com.j256.ormlite.misc.TransactionManager;
 import com.velocitypowered.api.util.UuidUtils;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -28,6 +31,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.sql.SQLException;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.function.Function;
@@ -119,7 +123,10 @@ public final class GtnhJoinStore implements LauncherSessionService.ClaimLookup {
         }
       }
       UUID localId = account == null ? UuidUtils.generateOfflinePlayerUuid(username) : account.getSavedUuid();
-      Link link = new Link(this.links.resolve(username.toLowerCase(Locale.ROOT)), portalId, proof.get("registeredAt").getAsLong(), localId);
+      long registeredAt = proof.get("registeredAt").getAsLong();
+      // Only a missing row that passed the external CRACKED check can authorize a new registration.
+      Link link = new Link(this.links.resolve(username.toLowerCase(Locale.ROOT)), portalId, registeredAt, localId,
+          account == null && mojang == null && registeredAt > 0);
       return new Identity(username, localId, account != null && link.matches(account) ? null : link);
     } finally {
       Files.deleteIfExists(receipt);
@@ -131,8 +138,27 @@ public final class GtnhJoinStore implements LauncherSessionService.ClaimLookup {
         && account.getHash().isEmpty() && account.getTotpToken().isEmpty() ? new Identity(username, account.getSavedUuid()) : null;
   }
 
-  /** Created only after this connection completes the local password / registration flow. */
-  public record Link(Path path, UUID portalId, long registeredAt, UUID localId) {
+  /** Bound to the verified launcher connection. An existing account always needs its own local proof before linking. */
+  public record Link(Path path, UUID portalId, long registeredAt, UUID localId, boolean newProfile) {
+
+    public RegisteredPlayer register(Dao<RegisteredPlayer, String> accounts, String username, InetSocketAddress address) throws SQLException {
+      if (!this.newProfile || this.registeredAt <= 0 || !this.localId.equals(UuidUtils.generateOfflinePlayerUuid(username))) {
+        throw new SQLException("Not a new GTNH launcher profile");
+      }
+      // A blank hash means premium. Keep only a bcrypt hash of a fresh, discarded random value.
+      RegisteredPlayer account = new RegisteredPlayer(username, this.localId, address).setPassword(UUID.randomUUID().toString());
+      return TransactionManager.callInTransaction(accounts.getConnectionSource(), () -> {
+        // The primary key decides races. Never update or link the winning row on conflict.
+        if (accounts.create(account) != 1) {
+          throw new SQLException("GTNH registration did not create an account");
+        }
+        this.remember(account);
+        if (!this.matches(account)) {
+          throw new IOException("GTNH registration link was not saved");
+        }
+        return account;
+      });
+    }
 
     private String binding(RegisteredPlayer account) {
       return this.portalId + " " + this.registeredAt + " " + this.localId + " " + account.getRegDate() + " " + account.getTokenIssuedAt();

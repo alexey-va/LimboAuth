@@ -37,13 +37,27 @@ GTNH H2 database and forwarding mode. Classic uses its own dispatcher.
 
 The launcher supplies a one-use proof for each connection. A confirmed
 Microsoft profile must match the saved premium identity. Players with a
-local GTNH password confirm it on their first login. New non-premium names
-complete local registration once. An account with local TOTP still uses
-the normal password and code prompt. Local links are kept in
-`plugins/limboauth/launcher-links`. A password change or a new registration
-requires confirmation again. Old accounts without a reliable registration
-time keep the password prompt. Profiles without a saved UUID need a regular
-login to populate it first.
+local GTNH password confirm it on their first login. An account with local
+TOTP still uses the normal password and code prompt. Profiles without a
+saved UUID need a regular login to populate it first.
+
+On the dedicated H2 proxy, a verified launcher profile with a known portal
+registration time, no Microsoft identity, a confirmed non-premium name and
+no local account registers automatically. The normal registration limits
+and events still apply. The proxy inserts a new local account and writes
+its link to `plugins/limboauth/launcher-links` before committing the insert.
+A conflicting insert cannot replace an account. If the link cannot be
+saved, the insert rolls back and the player can retry after storage recovers.
+The launcher login does not create an IP session.
+
+Automatic registration stores only a bcrypt hash of a discarded random
+value. The registration event receives no password. To log in outside the
+launcher, the player needs an administrator to set a local password after
+checking ownership. Back up the link directory together with H2. Losing a
+link, changing the local password or re-registering the portal profile
+requires local confirmation again. A matching nickname or offline UUID
+alone never restores a link. Without a reliable portal registration time
+the normal local prompt remains.
 
 ## See also
 

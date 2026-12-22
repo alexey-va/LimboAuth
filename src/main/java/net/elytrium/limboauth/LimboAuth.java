@@ -592,7 +592,7 @@ public class LimboAuth {
 
     RegisteredPlayer registeredPlayer = AuthSessionHandler.fetchInfo(this.playerDao, nickname);
 
-    // A verified launcher session is not a Microsoft session. First link needs a local password.
+    // A verified launcher session is not a Microsoft session. Existing accounts still need their local proof.
     boolean linking = AuthListener.pendingLink(player) != null;
     if (linking && registeredPlayer != null && (registeredPlayer.getHash().isEmpty()
         || !player.getUniqueId().equals(registeredPlayer.getSavedUuid()))) {
